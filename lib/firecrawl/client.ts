@@ -4,9 +4,14 @@
  * セルフホスト / クラウド Firecrawl インスタンスへの HTTP リクエストを管理
  * - 自動リトライ（エクスポネンシャルバックオフ）
  * - タイムアウト制御
+ *
+ * 上流 Firecrawl は v1 API を廃止したため（2026-12 時点の main は /v2 のみ）、
+ * ここで v1 形の引数・戻り値（ツール側の型）と v2 API の形を相互に変換する。
+ * ツール側（lib/mcp/tools）は今まで通りの型のまま使える。
  */
 
 import type {
+  ScrapeFormat,
   ScrapeRequest,
   ScrapeResponse,
   CrawlRequest,
@@ -20,6 +25,7 @@ import type {
   BatchScrapeStartResponse,
   SearchRequest,
   SearchResponse,
+  SearchResult,
   ExtractRequest,
   ExtractResponse,
 } from "./types";
@@ -235,15 +241,65 @@ async function fetchCancelEndpoint(
   }
 }
 
+// ── v1 形 → v2 形の変換 ──
+
+type V2Format = string | { type: string; [key: string]: unknown };
+
+/** v1 の formats（"screenshot@fullPage" など）を v2 の formats に変換 */
+function toV2Formats(formats?: ScrapeFormat[]): V2Format[] | undefined {
+  if (!formats) return undefined;
+  return formats.map((f): V2Format => {
+    if (f === "screenshot") return { type: "screenshot" };
+    if (f === "screenshot@fullPage") return { type: "screenshot", fullPage: true };
+    return f;
+  });
+}
+
+/** URL のパスの深さ（"/a/b" → 2） */
+function urlPathDepth(url: string): number {
+  try {
+    return new URL(url).pathname.split("/").filter((x) => x.length > 0).length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * v1 の maxDepth を v2 の includePaths / excludePaths に置き換える
+ * （上流の移行ガイドのやり方。v1 の深さは開始 URL のパスの深さからの相対）
+ */
+function maxDepthToPathFilters(
+  url: string,
+  maxDepth: number,
+  includePaths?: string[],
+  excludePaths?: string[]
+): { includePaths?: string[]; excludePaths?: string[] } {
+  const n = maxDepth + urlPathDepth(url);
+  if (!includePaths || includePaths.length === 0) {
+    return {
+      includePaths: [
+        `^(/+[^/]+){0,${n}}/*$`,
+        `^(/+[^/]+){0,${n}}/+index\\.(html|php)/*$`,
+      ],
+      excludePaths,
+    };
+  }
+  return {
+    includePaths,
+    excludePaths: [...(excludePaths ?? []), `^(/+[^/]+){${n + 1}}`],
+  };
+}
+
 // ── Scrape ──
 
 export async function scrape(params: ScrapeRequest): Promise<ScrapeResponse> {
+  const { formats, ...rest } = params;
   return fetchWithRetry<ScrapeResponse>(
-    `${getBaseUrl()}/v1/scrape`,
+    `${getBaseUrl()}/v2/scrape`,
     {
       method: "POST",
       headers: getHeaders(),
-      body: JSON.stringify(params),
+      body: JSON.stringify({ ...rest, formats: toV2Formats(formats) }),
     }
   );
 }
@@ -251,19 +307,49 @@ export async function scrape(params: ScrapeRequest): Promise<ScrapeResponse> {
 // ── Crawl ──
 
 export async function startCrawl(params: CrawlRequest): Promise<CrawlStartResponse> {
+  const {
+    allowBackwardLinks,
+    ignoreSitemap,
+    maxDepth,
+    ignoreRobotsTxt,
+    includePaths,
+    excludePaths,
+    scrapeOptions,
+    ...rest
+  } = params;
+  const paths =
+    maxDepth !== undefined
+      ? maxDepthToPathFilters(params.url, maxDepth, includePaths, excludePaths)
+      : { includePaths, excludePaths };
+  const body: Record<string, unknown> = {
+    ...rest,
+    ...paths,
+    ...(allowBackwardLinks !== undefined ? { crawlEntireDomain: allowBackwardLinks } : {}),
+    ...(ignoreSitemap ? { sitemap: "skip" } : {}),
+    // ignoreRobotsTxt は v2 ではチームのフラグが要る場合があるので、true の時だけ送る
+    ...(ignoreRobotsTxt ? { ignoreRobotsTxt: true } : {}),
+    ...(scrapeOptions
+      ? {
+          scrapeOptions: {
+            ...scrapeOptions,
+            formats: toV2Formats(scrapeOptions.formats),
+          },
+        }
+      : {}),
+  };
   return fetchWithRetry<CrawlStartResponse>(
-    `${getBaseUrl()}/v1/crawl`,
+    `${getBaseUrl()}/v2/crawl`,
     {
       method: "POST",
       headers: getHeaders(),
-      body: JSON.stringify(params),
+      body: JSON.stringify(body),
     }
   );
 }
 
 export async function getCrawlStatus(crawlId: string): Promise<CrawlStatusResponse> {
   return fetchWithRetry<CrawlStatusResponse>(
-    `${getBaseUrl()}/v1/crawl/${encodeURIComponent(crawlId)}`,
+    `${getBaseUrl()}/v2/crawl/${encodeURIComponent(crawlId)}`,
     {
       method: "GET",
       headers: getHeaders(),
@@ -273,37 +359,70 @@ export async function getCrawlStatus(crawlId: string): Promise<CrawlStatusRespon
 
 export async function cancelCrawl(crawlId: string): Promise<{ success: boolean; reason?: string }> {
   return fetchCancelEndpoint(
-    `${getBaseUrl()}/v1/crawl/${encodeURIComponent(crawlId)}`
+    `${getBaseUrl()}/v2/crawl/${encodeURIComponent(crawlId)}`
   );
 }
 
 export async function getCrawlErrors(crawlId: string): Promise<CrawlErrorsResponse> {
   return fetchErrorsEndpoint(
-    `${getBaseUrl()}/v1/crawl/${encodeURIComponent(crawlId)}/errors`
+    `${getBaseUrl()}/v2/crawl/${encodeURIComponent(crawlId)}/errors`
   );
 }
 
+interface V2ActiveCrawlItem {
+  id: string;
+  url: string;
+  status?: string;
+  createdAt?: string;
+  created_at?: string;
+}
+
 export async function getActiveCrawls(): Promise<ActiveCrawlsResponse> {
-  return fetchWithRetry<ActiveCrawlsResponse>(
-    `${getBaseUrl()}/v1/crawl/active`,
-    {
-      method: "GET",
-      headers: getHeaders(),
-    }
-  );
+  const result = await fetchWithRetry<{
+    success: boolean;
+    crawls?: V2ActiveCrawlItem[];
+    error?: string;
+  }>(`${getBaseUrl()}/v2/crawl/active`, {
+    method: "GET",
+    headers: getHeaders(),
+  });
+  return {
+    success: result.success,
+    error: result.error,
+    crawls: result.crawls?.map((c) => ({
+      id: c.id,
+      url: c.url,
+      // v2 の一覧は実行中のものだけを返し、status を持たないことがある
+      status: c.status ?? "scraping",
+      createdAt: c.createdAt ?? c.created_at,
+    })),
+  };
 }
 
 // ── Map ──
 
+type V2MapLink = string | { url: string; title?: string; description?: string };
+
 export async function mapSite(params: MapRequest): Promise<MapResponse> {
-  return fetchWithRetry<MapResponse>(
-    `${getBaseUrl()}/v1/map`,
-    {
-      method: "POST",
-      headers: getHeaders(),
-      body: JSON.stringify(params),
-    }
-  );
+  const { ignoreSitemap, ...rest } = params;
+  const result = await fetchWithRetry<{
+    success: boolean;
+    links?: V2MapLink[];
+    error?: string;
+  }>(`${getBaseUrl()}/v2/map`, {
+    method: "POST",
+    headers: getHeaders(),
+    body: JSON.stringify({
+      ...rest,
+      ...(ignoreSitemap ? { sitemap: "skip" } : {}),
+    }),
+  });
+  return {
+    success: result.success,
+    error: result.error,
+    // v2 の links は {url, title, description} の配列なので URL 文字列に戻す
+    links: result.links?.map((l) => (typeof l === "string" ? l : l.url)),
+  };
 }
 
 // ── Batch Scrape ──
@@ -311,12 +430,13 @@ export async function mapSite(params: MapRequest): Promise<MapResponse> {
 export async function startBatchScrape(
   params: BatchScrapeRequest
 ): Promise<BatchScrapeStartResponse> {
+  const { formats, ...rest } = params;
   return fetchWithRetry<BatchScrapeStartResponse>(
-    `${getBaseUrl()}/v1/batch/scrape`,
+    `${getBaseUrl()}/v2/batch/scrape`,
     {
       method: "POST",
       headers: getHeaders(),
-      body: JSON.stringify(params),
+      body: JSON.stringify({ ...rest, formats: toV2Formats(formats) }),
     }
   );
 }
@@ -325,7 +445,7 @@ export async function getBatchScrapeStatus(
   batchId: string
 ): Promise<CrawlStatusResponse> {
   return fetchWithRetry<CrawlStatusResponse>(
-    `${getBaseUrl()}/v1/batch/scrape/${encodeURIComponent(batchId)}`,
+    `${getBaseUrl()}/v2/batch/scrape/${encodeURIComponent(batchId)}`,
     {
       method: "GET",
       headers: getHeaders(),
@@ -337,7 +457,7 @@ export async function cancelBatchScrape(
   batchId: string
 ): Promise<{ success: boolean; reason?: string }> {
   return fetchCancelEndpoint(
-    `${getBaseUrl()}/v1/batch/scrape/${encodeURIComponent(batchId)}`
+    `${getBaseUrl()}/v2/batch/scrape/${encodeURIComponent(batchId)}`
   );
 }
 
@@ -345,32 +465,114 @@ export async function getBatchScrapeErrors(
   batchId: string
 ): Promise<CrawlErrorsResponse> {
   return fetchErrorsEndpoint(
-    `${getBaseUrl()}/v1/batch/scrape/${encodeURIComponent(batchId)}/errors`
+    `${getBaseUrl()}/v2/batch/scrape/${encodeURIComponent(batchId)}/errors`
   );
 }
 
 // ── Search ──
 
+interface V2SearchItem extends SearchResult {
+  metadata?: { title?: string; description?: string; sourceURL?: string; url?: string };
+}
+
 export async function search(params: SearchRequest): Promise<SearchResponse> {
-  return fetchWithRetry<SearchResponse>(
-    `${getBaseUrl()}/v1/search`,
-    {
-      method: "POST",
-      headers: getHeaders(),
-      body: JSON.stringify(params),
-    }
-  );
+  const { scrapeOptions, ...rest } = params;
+  const result = await fetchWithRetry<{
+    success: boolean;
+    data?: V2SearchItem[] | { web?: V2SearchItem[] };
+    error?: string;
+  }>(`${getBaseUrl()}/v2/search`, {
+    method: "POST",
+    headers: getHeaders(),
+    body: JSON.stringify({
+      ...rest,
+      ...(scrapeOptions
+        ? {
+            scrapeOptions: {
+              ...scrapeOptions,
+              formats: toV2Formats(scrapeOptions.formats),
+            },
+          }
+        : {}),
+    }),
+  });
+  // v2 は data.web に結果が入る（v1 は data が配列）
+  const items = Array.isArray(result.data) ? result.data : result.data?.web ?? [];
+  return {
+    success: result.success,
+    error: result.error,
+    data: items.map((item) => ({
+      url: item.url ?? item.metadata?.sourceURL ?? item.metadata?.url ?? "",
+      title: item.title ?? item.metadata?.title,
+      description: item.description ?? item.metadata?.description,
+      markdown: item.markdown,
+    })),
+  };
 }
 
 // ── Extract ──
 
+/**
+ * 上流の新しい版には /extract が無いため、v2 の scrape の json フォーマット
+ * （{ type: "json", prompt, schema }）を URL ごとに呼んで結果をまとめる。
+ * enableWebSearch は v2 の scrape には無いので使えない（無視する）。
+ */
 export async function extract(params: ExtractRequest): Promise<ExtractResponse> {
-  return fetchWithRetry<ExtractResponse>(
-    `${getBaseUrl()}/v1/extract`,
-    {
-      method: "POST",
-      headers: getHeaders(),
-      body: JSON.stringify(params),
-    }
+  const jsonFormat: Record<string, unknown> = { type: "json" };
+  if (params.prompt) jsonFormat.prompt = params.prompt;
+  if (params.schema) jsonFormat.schema = params.schema;
+
+  const results = await Promise.all(
+    params.urls.map(async (url) => {
+      try {
+        const res = await fetchWithRetry<{
+          success: boolean;
+          data?: { json?: unknown };
+          error?: string;
+        }>(`${getBaseUrl()}/v2/scrape`, {
+          method: "POST",
+          headers: getHeaders(),
+          body: JSON.stringify({ url, formats: [jsonFormat], onlyMainContent: true }),
+        });
+        return { url, ok: res.success, json: res.data?.json, error: res.error };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        return { url, ok: false, json: undefined, error: msg };
+      }
+    })
   );
+
+  const succeeded = results.filter((r) => r.ok && r.json !== undefined);
+  if (succeeded.length === 0) {
+    return {
+      success: false,
+      error: results.map((r) => `${r.url}: ${r.error ?? "no data"}`).join(" / "),
+    };
+  }
+
+  // 1 件ならそのまま。複数ならキーごとにまとめる（配列はつなぐ、それ以外は最初の値）
+  const data: Record<string, unknown> = {};
+  const sources: Record<string, string[]> = {};
+  for (const r of succeeded) {
+    const obj =
+      r.json !== null && typeof r.json === "object" && !Array.isArray(r.json)
+        ? (r.json as Record<string, unknown>)
+        : { result: r.json };
+    for (const [key, value] of Object.entries(obj)) {
+      if (value === null || value === undefined) continue;
+      const prev = data[key];
+      if (prev === undefined) {
+        data[key] = value;
+      } else if (Array.isArray(prev) && Array.isArray(value)) {
+        data[key] = [...prev, ...value];
+      }
+      (sources[key] ??= []).push(r.url);
+    }
+  }
+
+  return {
+    success: true,
+    data,
+    ...(params.showSources ? { sources } : {}),
+  };
 }
